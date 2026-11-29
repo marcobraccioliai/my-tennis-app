@@ -548,6 +548,89 @@ def _is_nome_giocatore(s: str) -> bool:
     return bool(re.search(r"[A-Za-zÀ-ÿ]", s_clean))
 
 
+def _is_intestazione_torneo(lines: List[str], idx: int) -> bool:
+    """
+    Riconosce l'inizio di un blocco torneo sia in layout PC ('Tennis' / '/' / Paese / '/' / Torneo)
+    sia in layout smartphone ('Tennis' / 'Tennis' / '/' / Paese / '/' / Torneo).
+    """
+    n = len(lines)
+    if idx >= n or lines[idx].lower() != "tennis":
+        return False
+    k = idx + 1
+    while k < n and lines[k].lower() == "tennis":
+        k += 1
+    return k < n and (lines[k] == "/" or _is_nome_giocatore(lines[k]))
+
+
+def _prepara_righe_pastone(raw_text: str) -> List[str]:
+    """
+    Normalizza le differenze di layout tra copia-incolla da PC e da smartphone:
+    - Collassa etichette 'Tennis' ripetute consecutivamente (layout smartphone).
+    - Collassa righe consecutive identiche di nomi giocatori (su smartphone ogni
+      giocatore compare duplicato su due righe consecutive).
+    """
+    raw_lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    normalized: List[str] = []
+    idx = 0
+    n = len(raw_lines)
+
+    while idx < n:
+        ln = raw_lines[idx]
+        low = ln.lower()
+
+        # Collassa 'Tennis' duplicato consecutivo
+        if low == "tennis":
+            while idx + 1 < n and raw_lines[idx + 1].lower() == "tennis":
+                idx += 1
+            normalized.append(ln)
+            idx += 1
+            continue
+
+        # Collassa nomi giocatore duplicati su righe consecutive (es. 'Cizek J.' / 'Cizek J.')
+        if (
+            _is_nome_giocatore(ln)
+            and idx + 1 < n
+            and raw_lines[idx + 1].strip().lower() == low
+        ):
+            while idx + 1 < n and raw_lines[idx + 1].strip().lower() == low:
+                idx += 1
+            normalized.append(ln)
+            idx += 1
+            continue
+
+        normalized.append(ln)
+        idx += 1
+
+    return normalized
+
+
+def _rileva_coppia_giocatori(lines: List[str], idx: int) -> Optional[Tuple[str, str, str, int]]:
+    """
+    Verifica se a partire da `idx` inizia una coppia di giocatori:
+    - Layout PC: `G1` / `-` (o `:`) / `G2` -> restituisce (G1, sep, G2, next_idx = idx + 3)
+    - Layout Smartphone: `G1` / `G2` (senza separatore intermedio) -> restituisce (G1, '-', G2, next_idx = idx + 2)
+    """
+    n = len(lines)
+    if idx >= n or not _is_nome_giocatore(lines[idx]):
+        return None
+    if _is_intestazione_torneo(lines, idx):
+        return None
+
+    # Caso 1: formato PC con separatore '-' o ':' tra i due giocatori
+    if idx + 2 < n and lines[idx + 1] in {"-", ":"} and _is_nome_giocatore(lines[idx + 2]):
+        return lines[idx], lines[idx + 1], lines[idx + 2], idx + 3
+
+    # Caso 2: formato smartphone con due giocatori consecutivi senza separatore
+    if (
+        idx + 1 < n
+        and _is_nome_giocatore(lines[idx + 1])
+        and not _is_intestazione_torneo(lines, idx + 1)
+    ):
+        return lines[idx], "-", lines[idx + 1], idx + 2
+
+    return None
+
+
 def _verifica_doppio(torneo: str, sottotitolo: str, g1: str, g2: str) -> Tuple[bool, str]:
     if "/" in (g1 or "") or "/" in (g2 or ""):
         return True, "Nomi con '/' (coppia di doppio)"
@@ -559,7 +642,7 @@ def _verifica_doppio(torneo: str, sottotitolo: str, g1: str, g2: str) -> Tuple[b
 
 
 def parse_pastone_oddsportal(raw_text: str, data_riferimento: date) -> Dict[str, Any]:
-    lines = [ln.strip() for ln in (raw_text or "").splitlines() if ln.strip()]
+    lines = _prepara_righe_pastone(raw_text)
     data_default_str = data_riferimento.isoformat()
 
     current_surface: Optional[str] = None
@@ -586,15 +669,17 @@ def parse_pastone_oddsportal(raw_text: str, data_riferimento: date) -> Dict[str,
 
         # Se la riga riporta una data esplicita (es. '24 novembre 2026', '24 Nov 2026', '24/11', 'domani')
         data_riga = _estrai_data_da_testo(ln, data_riferimento)
-        if data_riga and not (low == "tennis" and i + 1 < n and (lines[i + 1] == "/" or _is_nome_giocatore(lines[i + 1]))):
+        if data_riga and not _is_intestazione_torneo(lines, i):
             current_date_str = data_riga
             if low.startswith(("oggi", "domani", "ieri")):
                 current_subheader = ln
             i += 1
             continue
 
-        if low == "tennis" and i + 1 < n and (lines[i + 1] == "/" or _is_nome_giocatore(lines[i + 1])):
+        if _is_intestazione_torneo(lines, i):
             k = i + 1
+            while k < n and lines[k].lower() == "tennis":
+                k += 1
             if k < n and lines[k] == "/":
                 k += 1
             country = lines[k] if k < n else ""
@@ -647,13 +732,11 @@ def parse_pastone_oddsportal(raw_text: str, data_riferimento: date) -> Dict[str,
             i += 1
             continue
 
-        if _is_nome_giocatore(ln) and i + 2 < n and lines[i + 1] in {"-", ":"} and _is_nome_giocatore(lines[i + 2]):
+        coppia = _rileva_coppia_giocatori(lines, i)
+        if coppia is not None:
             ordine_counter += 1
             rif_pastone = f"#{ordine_counter} ({last_marker_or_time})"
-            g1 = ln
-            sep = lines[i + 1]
-            g2 = lines[i + 2]
-            j = i + 3
+            g1, sep, g2, j = coppia
             quotes: List[float] = []
             bad_tokens: List[str] = []
 
@@ -661,9 +744,9 @@ def parse_pastone_oddsportal(raw_text: str, data_riferimento: date) -> Dict[str,
                 tok = lines[j]
                 tok_low = tok.lower()
 
-                if tok_low == "tennis" and j + 1 < n and (lines[j + 1] == "/" or _is_nome_giocatore(lines[j + 1])):
+                if _is_intestazione_torneo(lines, j):
                     break
-                if _is_nome_giocatore(tok) and j + 2 < n and lines[j + 1] in {"-", ":"} and _is_nome_giocatore(lines[j + 2]):
+                if _rileva_coppia_giocatori(lines, j) is not None:
                     break
 
                 q = _pulisci_quota_token(tok)
